@@ -65,12 +65,38 @@ class NooHubCoordinator(DataUpdateCoordinator):
                 await asyncio.sleep(_SET_STATE_MIN_GAP)
 
     async def _async_update_data(self) -> dict:
-        try:
-            devices: list[dict] = await self.hass.async_add_executor_job(
-                self.api.get_devices
-            )
-        except NooHubApiError as err:
-            raise UpdateFailed(f"Error fetching NooHub devices: {err}") from err
+        """Poll the hub, serialized with set_state and tolerant of device_busy.
+
+        The poll takes the same lock as commands so it cannot collide with a
+        scene burst, and retries on device_busy. If the hub is still busy
+        after the retries, the previous data is kept instead of raising
+        UpdateFailed, which would mark every entity unavailable until the
+        next poll and make HA silently skip scene/service calls meanwhile.
+        """
+        async with self._set_state_lock:
+            last_err: NooHubApiError | None = None
+            for attempt in range(_SET_STATE_MAX_ATTEMPTS):
+                try:
+                    return await self._fetch_all()
+                except NooHubApiError as err:
+                    if err.api_message != _DEVICE_BUSY:
+                        raise UpdateFailed(f"Error fetching NooHub devices: {err}") from err
+                    last_err = err
+                    if attempt < _SET_STATE_MAX_ATTEMPTS - 1:
+                        await asyncio.sleep(_SET_STATE_RETRY_DELAY * (attempt + 1))
+            if self.data:
+                _LOGGER.warning(
+                    "Hub still busy after %d polls, keeping previous data: %s",
+                    _SET_STATE_MAX_ATTEMPTS,
+                    last_err,
+                )
+                return self.data
+            raise UpdateFailed(f"Error fetching NooHub devices: {last_err}") from last_err
+
+    async def _fetch_all(self) -> dict:
+        devices: list[dict] = await self.hass.async_add_executor_job(
+            self.api.get_devices
+        )
 
         retrievable_ids = [d["id"] for d in devices if d.get("retrievable")]
         states: dict[str, dict] = {}
@@ -80,6 +106,8 @@ class NooHubCoordinator(DataUpdateCoordinator):
                     self.api.get_state, retrievable_ids
                 )
             except NooHubApiError as err:
+                if err.api_message == _DEVICE_BUSY:
+                    raise
                 _LOGGER.warning("Failed to fetch device states: %s", err)
 
         return {
