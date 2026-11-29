@@ -60,6 +60,14 @@ class NooliteLightEntity(CoordinatorEntity[NooHubCoordinator], LightEntity):
         return bool(self._device.get("retrievable"))
 
     @property
+    def assumed_state(self) -> bool:
+        # TX-only devices (retrievable=false, e.g. SU-1 / SD-3-60) never report
+        # their real state: is_on is just the last command HA sent, so a wall
+        # switch or remote can make it stale. Flagging it as assumed tells HA
+        # (and its UI, which then shows separate on/off buttons) not to trust it.
+        return not self._retrievable
+
+    @property
     def device_info(self) -> DeviceInfo:
         d = self._device
         return DeviceInfo(
